@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import re
-from collections import deque
+from collections import Counter, deque
 from functools import lru_cache
 
 from . import llm
@@ -25,6 +25,7 @@ SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connec
 HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
 MAX_FACTS = 40
 MAX_PAGES = 6
+BM25_WEIGHT = 5.0                                      # how much a page's best BM25 chunk counts vs. graph citations
 
 
 @lru_cache(maxsize=1)
@@ -44,8 +45,22 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q = question.lower()
+    found = []
+    for n, d in g.nodes(data=True):
+        if not n.startswith(("sym:", "ent:")):
+            continue
+        label = canon(d.get("label", ""))
+        if not label or (" " not in label and "." not in label and len(label) < 4):
+            continue
+        if re.search(r"(?<![a-z0-9.])" + re.escape(label) + r"(?![a-z0-9])", q):
+            found.append((len(label), n))
+    out = [n for _, n in sorted(found, key=lambda x: (-x[0], x[1]))]
+    for c in get_retriever().search(question, k_pages):
+        node = f"page:{c['slug']}"
+        if node in g and node not in out:
+            out.append(node)
+    return out
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +70,26 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seed_set = set(start)
+    visited = set(start)
+    seen_edges: set = set()
+    edges: list[tuple] = []
+    queue = deque((s, 0) for s in start)
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= hops or (node not in seed_set and g.degree(node) > HUB_DEGREE):
+            continue
+        incident = list(g.out_edges(node, keys=True, data=True)) + list(g.in_edges(node, keys=True, data=True))
+        for u, v, key, d in incident:
+            if d.get("relation") in SKIP_RELATIONS or (u, v, key) in seen_edges:
+                continue
+            seen_edges.add((u, v, key))
+            edges.append((u, v, d))
+            other = v if u == node else u
+            if other not in visited:
+                visited.add(other)
+                queue.append((other, depth + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +110,43 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    qt = set(tokenize(question))
+    keep = [(u, v, d) for u, v, d in edges
+            if d.get("layer") == "llm" or d.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    keep.sort(key=lambda e: -_edge_score(e[2], qt, g, e[0], e[1]))
+    keep = keep[:MAX_FACTS]
+    lines, cites = [], Counter()
+    for u, v, d in keep:
+        src = d.get("source", "")
+        line = f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}  [{src}]"
+        if d.get("evidence"):
+            line += f' "{d["evidence"]}"'
+        lines.append(line)
+        if src:
+            cites[src] += 1
+    candidates = {n[len("page:"):] for n in nodes if n.startswith("page:")} | set(cites)
+    r = get_retriever()
+    scores = r.bm25.scores(tokenize(question))
+    by_page: dict[str, list[int]] = {}
+    for i, c in enumerate(r.chunks):
+        by_page.setdefault(c["slug"], []).append(i)
+    # rank pages by graph support (#facts citing them) plus lexical relevance (best BM25 chunk, scaled 0..BM25_WEIGHT)
+    page_best = {s: max(scores[i] for i in idx) for s, idx in by_page.items()}
+    top_score = max(page_best.values(), default=0) or 1.0
+    top = sorted(candidates, key=lambda s: (-(cites[s] + BM25_WEIGHT * page_best.get(s, 0) / top_score), s))[:MAX_PAGES]
+    passages = []
+    for slug in top:
+        idx = by_page.get(slug)
+        if idx:
+            best = max(idx, key=lambda i: scores[i])
+            passages.append(f"[{slug}] {r.chunks[best]['text']}")
+    parts = []
+    if lines:
+        parts.append("Facts from the knowledge graph:\n" + "\n".join(lines))
+    if passages:
+        parts.append("Passages:\n" + "\n\n".join(passages))
+    pages = list(dict.fromkeys(top + list(cites)))
+    return "\n\n".join(parts), pages
 
 
 # --------------------------------------------------------------------------- answer
@@ -89,7 +157,8 @@ def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
     nodes, edges = expand(g, start, hops)
     context, pages = textualize(g, question, nodes, edges)
     if hybrid:
-        extra = [c for c in get_retriever().search(question, 4) if c["slug"] not in pages]
+        # dedupe by chunk text, not by page: a page merely *cited* by a graph fact has no passage in context yet
+        extra = [c for c in get_retriever().search(question, 4) if c["text"] not in context]
         context += "\n\n" + "\n\n".join(f"[{c['slug']}] {c['text']}" for c in extra)
         pages += list(dict.fromkeys(c["slug"] for c in extra))
     return {"answer": generate(question, context), "pages": pages, "seeds": start[:10],
